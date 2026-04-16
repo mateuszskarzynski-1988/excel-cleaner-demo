@@ -3,8 +3,8 @@ __pycache__/
 .venv/
 venv/
 .env
-data/templates/*.json
-data/backups/*
+data/templates/**
+data/backups/**
 !data/templates/.gitkeep
 !data/backups/.gitkeep
 .DS_Store
