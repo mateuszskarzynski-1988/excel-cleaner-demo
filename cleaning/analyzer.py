@@ -57,6 +57,9 @@ class FileAnalysis:
     """Wynik analizy całego pliku (wszystkie arkusze)."""
     filename: str
     sheets: list[SheetAnalysis]
+    file_format: str = "xlsx"         # "xlsx" | "csv"
+    csv_delimiter: Optional[str] = None  # CSV only
+    csv_encoding: Optional[str] = None   # CSV only
 
 
 def _norm_empty(val) -> bool:
@@ -221,26 +224,25 @@ def _classify_merge_zone(merge: MergeInfo, header_row_1based: Optional[int]) -> 
     return "data"
 
 
-def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
-    """Przeanalizuj pojedynczy arkusz openpyxl."""
-    # Pobierz scalenia PRZED odczytem wartości
-    merges_raw = list(ws.merged_cells.ranges)
+def _analyze_grid(
+    sheet_name: str,
+    grid: list[list],
+    merges: list[MergeInfo],
+) -> SheetAnalysis:
+    """Core analysis working on a raw grid + optional merges.
 
-    # Pobierz surową siatkę (values_only=True po unmerge dałoby None dla wszystkich poza top-left)
-    # Zamiast tego: czytamy surowe wartości TAK JAK SĄ (z merges), żeby mieć pełny obraz
-    grid: list[list] = []
-    for row in ws.iter_rows(values_only=True):
-        grid.append(list(row))
-
+    Shared between xlsx path (openpyxl Worksheet) and csv path
+    (csv module reading rows as lists).
+    """
     n_rows = len(grid)
     n_cols = max((len(r) for r in grid), default=0)
 
-    # Wyrównaj wiersze do tej samej liczby kolumn
+    # Normalize row widths
     for r in grid:
         if len(r) < n_cols:
             r.extend([None] * (n_cols - len(r)))
 
-    # Pomiń puste wiersze od góry - ale pamiętaj o nich
+    # Skip leading empty rows
     skip_top = 0
     for row in grid:
         if _row_fill_ratio(row, n_cols) == 0:
@@ -248,14 +250,13 @@ def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
         else:
             break
 
-    # Po skipie szukaj headera
+    # Detect header in remaining content
     working_grid = grid[skip_top:]
     header_in_working = _detect_header_row(working_grid, n_cols)
 
     if header_in_working is not None:
-        # każdy wiersz z tekstem PRZED headerem to też "do usunięcia" (tytuły, merge)
         skip_top += header_in_working
-        header_row_1based = skip_top + 1  # w oryginalnej numeracji
+        header_row_1based = skip_top + 1
         header_values = [
             (str(v).strip() if not _norm_empty(v) else "")
             for v in grid[skip_top]
@@ -264,27 +265,14 @@ def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
         header_row_1based = None
         header_values = []
 
-    # Stopka
     skip_bottom = _detect_footer_rows(grid, skip_top if header_in_working is not None else None)
-
-    # Puste kolumny separatory
     empty_cols = _detect_empty_columns(
         grid, skip_top if header_in_working is not None else None
     )
 
-    # Merges + klasyfikacja
-    merges = []
-    for mr in merges_raw:
-        # mr to CellRange
-        mi = MergeInfo(
-            min_row=mr.min_row,
-            max_row=mr.max_row,
-            min_col=mr.min_col,
-            max_col=mr.max_col,
-            value=ws.cell(row=mr.min_row, column=mr.min_col).value,
-        )
+    # Classify merge zones now that we know where the header is
+    for mi in merges:
         mi.zone = _classify_merge_zone(mi, header_row_1based)
-        merges.append(mi)
 
     issues = []
     if skip_top > 0:
@@ -303,7 +291,7 @@ def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
         issues.append("Could not confidently detect the header row — please review manually")
 
     return SheetAnalysis(
-        sheet_name=ws.title,
+        sheet_name=sheet_name,
         n_rows=n_rows,
         n_cols=n_cols,
         header_row_idx=header_row_1based,
@@ -317,12 +305,142 @@ def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
     )
 
 
-def analyze_file(file_bytes: bytes, filename: str) -> FileAnalysis:
-    """Przeanalizuj wszystkie arkusze pliku Excel."""
+def analyze_sheet(ws: Worksheet) -> SheetAnalysis:
+    """Analyze an openpyxl worksheet."""
+    # Extract grid from worksheet
+    grid: list[list] = []
+    for row in ws.iter_rows(values_only=True):
+        grid.append(list(row))
+
+    # Extract merges with values
+    merges = []
+    for mr in ws.merged_cells.ranges:
+        merges.append(MergeInfo(
+            min_row=mr.min_row,
+            max_row=mr.max_row,
+            min_col=mr.min_col,
+            max_col=mr.max_col,
+            value=ws.cell(row=mr.min_row, column=mr.min_col).value,
+        ))
+
+    return _analyze_grid(ws.title, grid, merges)
+
+
+# ---------------------------------------------------------------------------
+# CSV support
+# ---------------------------------------------------------------------------
+
+def _detect_encoding(file_bytes: bytes) -> str:
+    """Try common encodings in order. UTF-8 with BOM first, then plain UTF-8,
+    then Windows-1250 (common in Polish CSV files), then Latin-1 fallback."""
+    if file_bytes.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    for enc in ("utf-8", "cp1250", "iso-8859-2", "iso-8859-1"):
+        try:
+            file_bytes.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "cp1250"  # last-resort fallback that won't raise
+
+
+def _detect_delimiter(text: str) -> str:
+    """Detect CSV delimiter among , ; | \\t.
+
+    Strategy:
+    1. Count occurrences of each candidate across the first ~20 non-empty lines.
+    2. Ignore lines with zero of all candidates (title/label lines, empty, etc).
+    3. Pick the candidate with the highest total; tie-breaker by consistency.
+
+    Falls back to csv.Sniffer as a secondary check.
+    """
+    import csv
+
+    sample = text[:16384]
+    lines = [l for l in sample.split("\n") if l.strip()][:20]
+    if not lines:
+        return ","
+
+    candidates = (",", ";", "|", "\t")
+    totals = {d: 0 for d in candidates}
+    line_counts = {d: [] for d in candidates}
+    for line in lines:
+        if not any(d in line for d in candidates):
+            continue  # skip separator-less lines (likely titles)
+        for d in candidates:
+            c = line.count(d)
+            totals[d] += c
+            if c > 0:
+                line_counts[d].append(c)
+
+    # Pick the candidate with highest total count of separators across the sample
+    if max(totals.values()) == 0:
+        # No structural separators at all — fall back to csv.Sniffer or comma
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;|\t")
+            return dialect.delimiter
+        except csv.Error:
+            return ","
+
+    # Sort by (total count, consistency preference)
+    def score(d):
+        counts = line_counts[d]
+        if not counts:
+            return (-1, 0)
+        # prefer delimiters where most lines have the same count (structural data)
+        most_common_count = max(set(counts), key=counts.count)
+        consistency = sum(1 for c in counts if c == most_common_count)
+        return (totals[d], consistency)
+
+    best = max(candidates, key=score)
+    return best
+
+
+def _analyze_csv(file_bytes: bytes, filename: str) -> FileAnalysis:
+    """Analyze a CSV file. CSVs have a single 'sheet' (the whole file) and no merges."""
+    import csv, io
+
+    encoding = _detect_encoding(file_bytes)
+    text = file_bytes.decode(encoding, errors="replace")
+
+    # Strip BOM leftover if decoding didn't already drop it
+    if text.startswith("\ufeff"):
+        text = text[1:]
+
+    delimiter = _detect_delimiter(text)
+
+    grid: list[list] = []
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    for row in reader:
+        # Convert empty strings to None for consistency with xlsx path
+        grid.append([(None if v == "" else v) for v in row])
+
+    # Use filename stem as sheet name (nicer UI). Template saving
+    # sets name_regex='.*' for CSVs so templates match across files.
+    sheet_name = filename.rsplit(".", 1)[0] if "." in filename else filename
+
+    sheet_analysis = _analyze_grid(sheet_name, grid, [])
+
+    return FileAnalysis(
+        filename=filename,
+        sheets=[sheet_analysis],
+        file_format="csv",
+        csv_delimiter=delimiter,
+        csv_encoding=encoding,
+    )
+
+
+def _analyze_xlsx(file_bytes: bytes, filename: str) -> FileAnalysis:
+    """Analyze xlsx / xlsm file via openpyxl."""
     import io
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=False)
-    sheets = []
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        sheets.append(analyze_sheet(ws))
-    return FileAnalysis(filename=filename, sheets=sheets)
+    sheets = [analyze_sheet(wb[sn]) for sn in wb.sheetnames]
+    return FileAnalysis(filename=filename, sheets=sheets, file_format="xlsx")
+
+
+def analyze_file(file_bytes: bytes, filename: str) -> FileAnalysis:
+    """Dispatcher: xlsx or csv based on file extension."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext == "csv":
+        return _analyze_csv(file_bytes, filename)
+    return _analyze_xlsx(file_bytes, filename)

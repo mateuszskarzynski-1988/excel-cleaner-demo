@@ -44,6 +44,7 @@ from platform_layer.auth import get_current_user
 from platform_layer.storage import get_storage
 from platform_layer.config import load_config
 from ui.components import sheet_summary, render_sheet_editor
+from ui.preview_view import render_before_panel, render_after_panel, render_legend
 from ui.diff_view import render_diff
 from ui.report_view import build_report_text, build_batch_report_text
 
@@ -174,17 +175,57 @@ def _build_xlsx_bytes(results: list[CleaningResult]) -> bytes:
     return buf.read()
 
 
+def _build_csv_bytes(result: CleaningResult, delimiter: str) -> bytes:
+    """Build CSV bytes for a single cleaning result. UTF-8 with BOM (Excel-friendly)."""
+    import csv
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delimiter or ",", lineterminator="\r\n")
+    writer.writerow(list(result.df.columns))
+    for _, row in result.df.iterrows():
+        writer.writerow([
+            "" if (v is None or (isinstance(v, float) and pd.isna(v))) else v
+            for v in row.values
+        ])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def _build_output_bytes(entry: BatchFileEntry) -> tuple[bytes, str, str]:
+    """Build cleaned output for an entry. Returns (bytes, output_filename, mime_type).
+
+    Output format matches input: CSV in → CSV out, XLSX in → XLSX out.
+    """
+    results = entry.cleaned_results or []
+    base = entry.filename.rsplit(".", 1)[0]
+
+    if entry.analysis.file_format == "csv":
+        if results:
+            out = _build_csv_bytes(results[0], entry.analysis.csv_delimiter or ",")
+        else:
+            out = b""
+        return out, f"{base}_CLEAN.csv", "text/csv"
+
+    # xlsx / xlsm → xlsx (we don't preserve macros)
+    out = _build_xlsx_bytes(results)
+    return (
+        out,
+        f"{base}_CLEAN.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
 def _build_batch_zip(entries: list[BatchFileEntry], user: str) -> bytes:
-    """Create a ZIP with all cleaned files + combined report."""
+    """Create a ZIP with all cleaned files + combined report.
+
+    Preserves original format per file (CSV → CSV, XLSX → XLSX).
+    """
     buf = io.BytesIO()
     file_reports = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for entry in entries:
             if entry.status != FileStatus.CLEANED or not entry.cleaned_results:
                 continue
-            xlsx = _build_xlsx_bytes(entry.cleaned_results)
-            clean_name = entry.filename.rsplit(".", 1)[0] + "_CLEAN.xlsx"
-            zf.writestr(f"files/{clean_name}", xlsx)
+            out_bytes, out_name, _ = _build_output_bytes(entry)
+            zf.writestr(f"files/{out_name}", out_bytes)
             file_reports.append((
                 entry.filename,
                 entry.matched_template.name if entry.matched_template else None,
@@ -198,6 +239,8 @@ def _build_batch_zip(entries: list[BatchFileEntry], user: str) -> bytes:
 
 def _save_template_from_entry(entry: BatchFileEntry, user: str, name: str, regex_pattern: str) -> Template:
     """Build and save a template based on the entry's current decisions."""
+    is_csv = entry.analysis.file_format == "csv"
+
     sheets_cfg: list[SheetConfig] = []
     for sheet in entry.analysis.sheets:
         if sheet.sheet_name not in entry.decisions:
@@ -210,13 +253,14 @@ def _save_template_from_entry(entry: BatchFileEntry, user: str, name: str, regex
                     expected_cols = list(r.df.columns)
                     break
         if not expected_cols:
-            # Run a synthetic clean to get column names
             res = clean_sheet(sheet, dec)
             expected_cols = list(res.df.columns)
 
         sheets_cfg.append(SheetConfig(
             name=sheet.sheet_name,
-            name_regex=None,
+            # For CSV, sheet name == filename stem and varies across runs.
+            # Use wildcard regex so template matches any CSV 'sheet' name.
+            name_regex=".*" if is_csv else None,
             header_row=0,
             skip_rows_top=dec.remove_top_rows,
             skip_rows_bottom=dec.remove_bottom_rows,
@@ -306,10 +350,10 @@ def phase_upload() -> None:
 
     st.subheader("Upload files")
     uploaded = st.file_uploader(
-        "Drop one or more Excel files here",
-        type=["xlsx", "xlsm"],
+        "Drop one or more files here",
+        type=["xlsx", "xlsm", "csv"],
         accept_multiple_files=True,
-        help="Upload 1 file for single-file flow, or multiple files for batch mode.",
+        help="Accepts .xlsx, .xlsm, and .csv. Upload 1 file for single-file flow, or multiple for batch mode.",
     )
 
     if not uploaded:
@@ -421,8 +465,19 @@ def phase_single_result() -> None:
     results = entry.cleaned_results
     filename = entry.filename
 
-    # Top-level success + downloads (visible first)
     st.title("✅ Done")
+
+    # Prominent match banner (item a): clear confirmation of what happened
+    if entry.matched_template:
+        st.success(
+            f"✅ **`{filename}`** matched template **{entry.matched_template.name}** "
+            f"(v{entry.matched_template.version}) — auto-cleaned using saved rules."
+        )
+    else:
+        st.info(
+            f"🆕 **`{filename}`** had no matching template — cleaned using auto-detected rules. "
+            f"Save a template below to auto-clean similar files next time."
+        )
 
     total_rows = sum(len(r.df) for r in results)
     col_a, col_b, col_c = st.columns(3)
@@ -433,9 +488,20 @@ def phase_single_result() -> None:
         entry.matched_template.name if entry.matched_template else "—",
     )
 
+    # What the template did — clear per-sheet breakdown (item a: user knows what happened)
+    if entry.matched_template:
+        with st.expander("📋 What the template did", expanded=True):
+            for sheet in entry.analysis.sheets:
+                if sheet.sheet_name not in entry.decisions:
+                    st.caption(f"📄 {sheet.sheet_name} — skipped (not in template)")
+                    continue
+                decision = entry.decisions[sheet.sheet_name]
+                st.markdown(f"**📄 {sheet.sheet_name}**")
+                st.markdown(sheet_summary(sheet, decision))
+                st.markdown("")
+
     st.markdown("### Download")
-    xlsx_bytes = _build_xlsx_bytes(results)
-    clean_name = filename.rsplit(".", 1)[0] + "_CLEAN.xlsx"
+    out_bytes, out_name, mime_type = _build_output_bytes(entry)
     report = build_report_text(
         filename=filename,
         user=user.username,
@@ -446,9 +512,9 @@ def phase_single_result() -> None:
     col1, col2 = st.columns(2)
     col1.download_button(
         "⬇️ Download cleaned file",
-        data=xlsx_bytes,
-        file_name=clean_name,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        data=out_bytes,
+        file_name=out_name,
+        mime=mime_type,
         type="primary",
         use_container_width=True,
     )
@@ -460,18 +526,29 @@ def phase_single_result() -> None:
         use_container_width=True,
     )
 
-    # Details — collapsed
-    with st.expander("📋 What was changed", expanded=False):
+    # Nice before/after preview with color coding (item b: same view as in review)
+    with st.expander("👁️ Before / after preview", expanded=False):
+        render_legend()
+        for sheet in entry.analysis.sheets:
+            if sheet.sheet_name not in entry.decisions:
+                continue
+            decision = entry.decisions[sheet.sheet_name]
+            st.markdown(f"**📄 {sheet.sheet_name}**")
+            p1, p2 = st.columns(2)
+            with p1:
+                render_before_panel(sheet, decision)
+            with p2:
+                result_for_sheet = next(
+                    (r for r in results if r.sheet_name == sheet.sheet_name), None
+                )
+                if result_for_sheet is not None:
+                    render_after_panel(result_for_sheet.df)
+            st.markdown("---")
+
+    with st.expander("📄 Full cleaning log", expanded=False):
         st.code(report, language="text")
 
-    with st.expander("📄 Preview cleaned sheets", expanded=False):
-        for res in results:
-            st.markdown(f"**{res.sheet_name}** — {len(res.df)} × {len(res.df.columns)}")
-            st.dataframe(res.df, use_container_width=True)
-
     st.divider()
-
-    # Template save — collapsed
     _template_save_section(entry, user, prefix="single")
 
     st.divider()
@@ -714,7 +791,10 @@ def phase_batch_review() -> None:
     elif entry.status == FileStatus.NEW:
         st.info("🆕 No matching template — review and optionally save one.")
     elif entry.status == FileStatus.READY:
-        st.success("✅ Template matches perfectly. Changes here are optional.")
+        st.success(
+            f"✅ Matched template **{entry.matched_template.name}** "
+            f"(v{entry.matched_template.version}). Review below is optional."
+        )
 
     st.subheader("What will be cleaned")
 

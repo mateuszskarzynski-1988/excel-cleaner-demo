@@ -97,7 +97,9 @@ Dockerfile + container. `APP_ENV=azure`. Storage via Azure Blob + Managed Identi
 
 ## Known limitations (MVP)
 
-- Only `.xlsx` and `.xlsm` (no CSV yet).
+- `.xlsx`, `.xlsm`, and `.csv` supported.
+- CSV: auto-detects delimiter (`,` `;` `|` `\t`) and encoding (UTF-8, Windows-1250, ISO-8859-2).
+- CSV output preserves the source delimiter; files are written as UTF-8 with BOM (Excel-friendly).
 - Multi-sheet: template remembers required sheets; extras are skipped.
 - "Per team" scope: currently per user. Easy extension in `LocalStorage.list_templates`.
 - Data types: this version focuses on STRUCTURE. Date/number format cleaning is a later iteration.
