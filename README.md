@@ -9,6 +9,13 @@ Web app for structural cleaning of Excel files before MDM ingestion
 - **Before/after preview** with color-coded highlights.
 - **Remembers templates** per filename pattern (regex). Next upload → auto-clean.
 - **Detects structure changes** and asks for confirmation before updating the template.
+- **Advanced templates (transformers)** — predefined cleaning logic for known file types.
+  The app auto-detects the file type by filename, picks the right transformer,
+  and produces MDM-ready output with no user configuration. Currently supported:
+  - `Benavides / Buenavides Daily Sales` — CSV, cleans totals row + scientific-notation codes + currency, adds Date from Año/Mes/Día
+  - `Rabbit Monthly Inventory` — xlsx, transposes cities from columns to rows, fills down supplier, adds Date from filename
+  - `El Duero Monthly Sales` — xlsx, picks Spanish-month sheet, resolves formulas to values, cleans #REF! leftovers, adds Date from sheet name
+  - `Guadalajara Quarterly Report` — xlsx, unpivots total × monthly% into one row per month, adds Date from sheet name quarter
 - **Batch mode** — drop 10+ files at once, see a status dashboard, bulk-clean the ones that match templates, review the rest individually.
 - **Original backups** (30 days by default).
 - **Cleaning report** — in-app preview + downloadable `.txt`. For batches, a combined `report.txt` inside the ZIP.
@@ -46,10 +53,18 @@ Data (templates + backups) lives under `./data/`:
 app.py                     Streamlit UI + router
 cleaning/
 ├── analyzer.py            detect structure of dirty file
-├── operations.py          execute cleaning
+├── operations.py          execute cleaning (basic cleanup)
 ├── merged_cells.py        merge handling per zone
 ├── diff.py                compare against template
-└── batch.py               batch state management
+├── batch.py               batch state management
+└── transformers/          advanced per-file-type cleaning
+    ├── base.py            FileTransformer interface + TransformerResult
+    ├── helpers.py         Spanish months, date extraction, currency, scientific notation
+    ├── registry.py        list of all transformers + auto-detection
+    ├── benavides.py       Benavides Daily Sales (CSV)
+    ├── rabbit.py          Rabbit Monthly Inventory (xlsx, unpivot cities)
+    ├── el_duero.py        El Duero Monthly Sales (xlsx, formula → value)
+    └── guadalajara.py     Guadalajara Quarterly (xlsx, split total × monthly%)
 templates/
 ├── model.py               Template, SheetConfig, MergeRules
 ├── matcher.py             filename ↔ template match
@@ -65,6 +80,16 @@ ui/
 └── report_view.py         cleaning reports (single + batch)
 data/                      local storage (gitignored)
 ```
+
+### Adding a new transformer
+
+To add cleaning logic for a new file type:
+
+1. Create `cleaning/transformers/your_filename.py` with a class inheriting from `FileTransformer`.
+2. Implement `matches(filename)` (typically a regex) and `transform(file_bytes, filename) -> TransformerResult`.
+3. Register the instance in `cleaning/transformers/registry.py` in the `TRANSFORMERS` list.
+
+Each transformer keeps its tweakable parameters (sheet name, column names, regex patterns) in a `CONFIG` dict at the top of the module — edit that, not the logic, when the file format changes.
 
 ### `platform_layer/`
 

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from cleaning.analyzer import FileAnalysis
 from cleaning.diff import FileDiff
 from cleaning.operations import CleaningDecision, CleaningResult
 from templates.model import Template
+
+if TYPE_CHECKING:
+    from cleaning.transformers.base import FileTransformer, TransformerResult
 
 
 class FileStatus(str, Enum):
@@ -36,6 +39,15 @@ class BatchFileEntry:
     # When user saves/updates template after review
     updated_template: Optional[Template] = None
 
+    # --- Transformer support (Session 1 additions) ---
+    # If a transformer was auto-detected for this file, it's stored here.
+    # The user can override it (switch to basic cleanup or a different transformer).
+    detected_transformer: Optional["FileTransformer"] = None
+    # What the user decided: None = basic cleanup, FileTransformer instance = use that transformer.
+    selected_transformer: Optional["FileTransformer"] = None
+    # Set when cleaning is done via transformer (instead of basic cleanup)
+    transformer_result: Optional["TransformerResult"] = None
+
     @property
     def is_actionable(self) -> bool:
         """Can be cleaned right now without review."""
@@ -45,6 +57,11 @@ class BatchFileEntry:
     def needs_review(self) -> bool:
         """User must review before cleaning."""
         return self.status in (FileStatus.NEW, FileStatus.CHANGED)
+
+    @property
+    def uses_transformer(self) -> bool:
+        """True if this file will be/was cleaned via a transformer (not basic cleanup)."""
+        return self.selected_transformer is not None
 
 
 def initial_status(matched_template: Optional[Template], diff: Optional[FileDiff]) -> FileStatus:

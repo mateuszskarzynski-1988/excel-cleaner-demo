@@ -37,6 +37,8 @@ from cleaning.batch import (
     initial_status,
     batch_summary,
 )
+from cleaning.transformers.registry import detect_transformer, list_transformers, get_transformer_by_name
+from cleaning.transformers.base import FileTransformer, TransformerResult
 from templates.model import Template, SheetConfig, MergeRules
 from templates.regex_suggester import suggest_regex, test_regex
 from templates.matcher import match_template
@@ -90,14 +92,14 @@ def _reset() -> None:
 def _process_uploaded_file(
     file_bytes: bytes, filename: str, user: str, storage
 ) -> BatchFileEntry:
-    """Run full analysis + template match + backup for a single file."""
+    """Run full analysis + transformer detection + template match + backup for a single file."""
     # Backup
     try:
         storage.backup_original(file_bytes, filename, user)
     except Exception:
         pass
 
-    # Analyze
+    # Analyze (needed for preview even when using a transformer)
     try:
         analysis = analyze_file(file_bytes, filename)
     except Exception as e:
@@ -110,7 +112,27 @@ def _process_uploaded_file(
         )
         return entry
 
-    # Match template
+    # Detect transformer (advanced predefined template)
+    detected_transformer = detect_transformer(filename)
+
+    # If a transformer is detected, file is READY for one-click clean —
+    # no need to match basic templates.
+    if detected_transformer is not None:
+        entry = BatchFileEntry(
+            filename=filename,
+            file_bytes=file_bytes,
+            analysis=analysis,
+            matched_template=None,
+            diff=None,
+            status=FileStatus.READY,
+            decisions={},
+            detected_transformer=detected_transformer,
+            selected_transformer=detected_transformer,
+        )
+        return entry
+
+    # No transformer → fall back to basic cleanup + template matching
+    from templates.matcher import match_template  # local import to avoid cycles
     templates = storage.list_templates(owner=user)
     matched = match_template(filename, templates)
 
@@ -145,7 +167,30 @@ def _process_uploaded_file(
 
 
 def _execute_cleaning(entry: BatchFileEntry) -> None:
-    """Run the cleaning operations on a single entry, store results."""
+    """Run the cleaning operations on a single entry, store results.
+
+    Two paths:
+    - If a transformer is selected: run the transformer, wrap result as CleaningResult.
+    - Otherwise: run the basic structural cleanup on each sheet.
+    """
+    if entry.selected_transformer is not None:
+        # Transformer path
+        try:
+            tresult = entry.selected_transformer.transform(entry.file_bytes, entry.filename)
+            entry.transformer_result = tresult
+            # Wrap as CleaningResult for consistent downstream handling
+            entry.cleaned_results = [CleaningResult(
+                sheet_name=tresult.sheet_name,
+                df=tresult.df,
+                log=[f"=== Transformer: {entry.selected_transformer.display_name} ==="] + tresult.log,
+            )]
+            entry.status = FileStatus.CLEANED
+        except Exception as e:
+            entry.status = FileStatus.ERROR
+            entry.error_message = f"Transformer failed: {e}"
+        return
+
+    # Basic cleanup path (unchanged)
     results: list[CleaningResult] = []
     for sheet in entry.analysis.sheets:
         if sheet.sheet_name in entry.decisions:
@@ -408,6 +453,20 @@ def phase_single_review() -> None:
 
     st.title(f"📄 {entry.filename}")
 
+    # Transformer banner — takes priority over template banners
+    if entry.detected_transformer is not None:
+        _render_transformer_banner(entry, prefix="single")
+        st.divider()
+        if st.button("🧹 Clean file", type="primary", use_container_width=True, key="single_clean_transformer"):
+            _execute_cleaning(entry)
+            st.session_state["phase"] = "single_result"
+            st.rerun()
+        if st.button("❌ Cancel", use_container_width=True, key="single_cancel_transformer"):
+            _reset()
+            st.rerun()
+        return
+
+    # Basic cleanup path (no transformer)
     if entry.status == FileStatus.CHANGED:
         st.warning(
             f"⚠️ File matches template **{entry.matched_template.name}**, "
@@ -420,6 +479,9 @@ def phase_single_review() -> None:
             "🆕 New file — no matching template. Review the detected structure, "
             "clean it, and optionally save a template for next time."
         )
+
+    # Offer to switch to a transformer (if user's file was misrecognized)
+    _render_transformer_switcher(entry, prefix="single")
 
     st.subheader("What will be cleaned")
 
@@ -452,6 +514,57 @@ def phase_single_review() -> None:
         st.rerun()
 
 
+def _render_transformer_banner(entry: BatchFileEntry, prefix: str) -> None:
+    """Show a prominent banner saying 'this file matched transformer X'."""
+    t = entry.detected_transformer
+    st.success(
+        f"🎯 **Detected: {t.display_name}** (advanced template)\n\n"
+        f"_{t.description}_"
+    )
+
+    with st.expander("Not the right match? Change template", expanded=False):
+        _render_transformer_override(entry, prefix)
+
+
+def _render_transformer_switcher(entry: BatchFileEntry, prefix: str) -> None:
+    """For files without a detected transformer, offer to pick one anyway (edge case)."""
+    with st.expander("🔀 Use a predefined template instead?", expanded=False):
+        st.caption(
+            "If this file looks like one of the predefined types below, you can pick it "
+            "instead of the basic cleanup."
+        )
+        _render_transformer_override(entry, prefix)
+
+
+def _render_transformer_override(entry: BatchFileEntry, prefix: str) -> None:
+    """Shared dropdown for picking/changing transformer."""
+    options = ["(Basic cleanup — no template)"] + [t.display_name for t in list_transformers()]
+    current_name = entry.selected_transformer.display_name if entry.selected_transformer else options[0]
+    try:
+        current_idx = options.index(current_name)
+    except ValueError:
+        current_idx = 0
+
+    choice = st.selectbox(
+        "Template to use",
+        options=options,
+        index=current_idx,
+        key=f"{prefix}_transformer_choice",
+    )
+
+    if choice == options[0]:
+        new_selection = None
+    else:
+        new_selection = next((t for t in list_transformers() if t.display_name == choice), None)
+
+    # Apply the change if it differs from current
+    if (new_selection is None and entry.selected_transformer is not None) or \
+       (new_selection is not None and (entry.selected_transformer is None or
+                                        new_selection.name != entry.selected_transformer.name)):
+        entry.selected_transformer = new_selection
+        st.info(f"Switched to: **{choice}**. Click 'Clean file' to apply.")
+
+
 # ============================================================================
 # PHASE: SINGLE RESULT
 # ============================================================================
@@ -467,8 +580,17 @@ def phase_single_result() -> None:
 
     st.title("✅ Done")
 
-    # Prominent match banner (item a): clear confirmation of what happened
-    if entry.matched_template:
+    # Prominent match banner — clear confirmation of what happened
+    if entry.selected_transformer is not None:
+        st.success(
+            f"🎯 **`{filename}`** was processed with **{entry.selected_transformer.display_name}** "
+            f"(advanced template)."
+        )
+        # Show transformer warnings if any
+        if entry.transformer_result and entry.transformer_result.warnings:
+            for w in entry.transformer_result.warnings:
+                st.warning(w)
+    elif entry.matched_template:
         st.success(
             f"✅ **`{filename}`** matched template **{entry.matched_template.name}** "
             f"(v{entry.matched_template.version}) — auto-cleaned using saved rules."
@@ -707,11 +829,13 @@ def phase_batch_dashboard() -> None:
 
             if entry.matched_template:
                 cols[1].caption(f"📋 {entry.matched_template.name}")
+            elif entry.detected_transformer is not None:
+                cols[1].caption(f"🎯 {entry.detected_transformer.display_name}")
             else:
                 cols[1].caption("—")
 
             status_emoji = {
-                FileStatus.READY: "✅ Ready",
+                FileStatus.READY: "🎯 Ready (advanced)" if entry.detected_transformer else "✅ Ready",
                 FileStatus.CHANGED: "⚠️ Changed",
                 FileStatus.NEW: "🆕 New",
                 FileStatus.DONE: "✅ Reviewed",
@@ -781,6 +905,30 @@ def phase_batch_review() -> None:
 
     st.title(f"📄 {entry.filename}")
 
+    # Transformer path
+    if entry.detected_transformer is not None:
+        _render_transformer_banner(entry, prefix=f"batch_{idx}")
+        st.divider()
+        col1, col2 = st.columns([1, 1])
+        if col1.button(
+            "✅ Confirm and return to batch",
+            type="primary",
+            use_container_width=True,
+            key=f"batch_{idx}_confirm_transformer",
+        ):
+            entry.status = FileStatus.DONE
+            st.session_state["phase"] = st.session_state["return_phase"] or "batch_dashboard"
+            st.rerun()
+        if col2.button(
+            "← Back without changes",
+            use_container_width=True,
+            key=f"batch_{idx}_back_transformer",
+        ):
+            st.session_state["phase"] = st.session_state["return_phase"] or "batch_dashboard"
+            st.rerun()
+        return
+
+    # Basic cleanup path (unchanged from before)
     if entry.status == FileStatus.CHANGED:
         st.warning(
             f"⚠️ Matches template **{entry.matched_template.name}**, "
@@ -795,6 +943,8 @@ def phase_batch_review() -> None:
             f"✅ Matched template **{entry.matched_template.name}** "
             f"(v{entry.matched_template.version}). Review below is optional."
         )
+
+    _render_transformer_switcher(entry, prefix=f"batch_{idx}")
 
     st.subheader("What will be cleaned")
 
